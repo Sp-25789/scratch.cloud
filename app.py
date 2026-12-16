@@ -3,6 +3,7 @@ from flask import Flask, jsonify
 import os
 import scratchattach as sa
 import threading
+import time
 
 app = Flask(__name__)
 
@@ -12,6 +13,7 @@ CLOUD_VARIABLE = "待機"
 processing = False
 cloud = None
 lock = threading.Lock()
+
 
 def connect_scratch():
     global cloud
@@ -24,13 +26,16 @@ def connect_scratch():
 
     return cloud
 
+
 @app.route("/")
 def home():
     return "Scratch OCR Server is running!"
 
+
 @app.route("/health")
 def health():
     return jsonify({"status": "ready"})
+
 
 @app.route("/start", methods=["POST"])
 def start():
@@ -43,23 +48,37 @@ def start():
 
     try:
         connect_scratch()
-        cloud.set_var(CLOUD_VARIABLE, 1)
+
+        cloud.set_var(CLOUD_VARIABLE, "1")
+
+        time.sleep(1)
+
+        value = cloud.get_var(CLOUD_VARIABLE)
 
         return jsonify({
             "status": "started",
-            "message": "Scratch connection successful"
+            "message": "Scratch connection successful",
+            "cloud_value": value
         })
+
     except Exception as e:
         processing = False
+
         return jsonify({
             "status": "error",
             "message": str(e)
         }), 500
 
+
 @app.route("/finish", methods=["POST"])
 def finish():
     global processing
-    processing = False
+
+    with lock:
+        processing = False
 
     return jsonify({"status": "finished"})
 
+
+if __name__ == "__main__":
+    app.run()
