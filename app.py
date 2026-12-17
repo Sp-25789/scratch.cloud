@@ -4,6 +4,7 @@ import os
 import scratchattach as sa
 import threading
 import time
+import psutil
 
 app = Flask(__name__)
 
@@ -25,6 +26,45 @@ data_lock = threading.Lock()
 state_lock = threading.Lock()
 connection_lock = threading.Lock()
 
+
+# ==============================
+# メモリ監視
+# ==============================
+
+def get_memory_usage():
+    process = psutil.Process(os.getpid())
+    memory = process.memory_info().rss
+
+    return round(memory / 1024 / 1024, 2)
+
+
+def memory_monitor():
+    while True:
+        try:
+            memory = get_memory_usage()
+
+            print(
+                f"MEMORY USAGE: {memory} MB "
+                f"(PID: {os.getpid()})",
+                flush=True
+            )
+
+        except Exception as e:
+            print("MEMORY MONITOR ERROR:", repr(e), flush=True)
+
+        time.sleep(30)
+
+
+memory_thread = threading.Thread(
+    target=memory_monitor,
+    daemon=True
+)
+memory_thread.start()
+
+
+# ==============================
+# Scratch接続
+# ==============================
 
 def connect_scratch():
     global session, control_cloud, event_cloud
@@ -56,6 +96,10 @@ def stop_events():
     event_cloud = None
 
 
+# ==============================
+# 基本ページ
+# ==============================
+
 @app.route("/")
 def home():
     return "Scratch OCR Server is running!"
@@ -63,8 +107,16 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ready"})
+    return jsonify({
+        "status": "ready",
+        "memory_mb": get_memory_usage(),
+        "pid": os.getpid()
+    })
 
+
+# ==============================
+# 待機変数操作
+# ==============================
 
 @app.route("/set_waiting", methods=["POST"])
 def set_waiting():
@@ -97,6 +149,10 @@ def set_waiting():
             "message": str(e)
         }), 500
 
+
+# ==============================
+# 受信開始
+# ==============================
 
 @app.route("/start", methods=["POST"])
 def start():
@@ -211,6 +267,10 @@ def start():
         }), 500
 
 
+# ==============================
+# 状態確認
+# ==============================
+
 @app.route("/status")
 def status():
     with data_lock:
@@ -224,6 +284,10 @@ def status():
         })
 
 
+# ==============================
+# 受信データ確認
+# ==============================
+
 @app.route("/data")
 def data():
     with data_lock:
@@ -232,6 +296,10 @@ def data():
             "data": received_data
         })
 
+
+# ==============================
+# 受信終了
+# ==============================
 
 @app.route("/finish", methods=["POST"])
 def finish():
