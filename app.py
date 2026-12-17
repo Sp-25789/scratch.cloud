@@ -14,26 +14,46 @@ DATA_VARIABLES = ["通信1", "通信2", "通信3", "通信4", "通信5"]
 processing = False
 completed = False
 
-cloud = None
 session = None
+control_cloud = None
+event_cloud = None
 events = None
 
 received_data = []
 
 data_lock = threading.Lock()
 state_lock = threading.Lock()
+connection_lock = threading.Lock()
 
 
 def connect_scratch():
-    global session, cloud
+    global session, control_cloud, event_cloud
 
     username = os.environ["SCRATCH_USERNAME"]
     password = os.environ["SCRATCH_PASSWORD"]
 
     session = sa.login(username, password)
-    cloud = session.connect_cloud(PROJECT_ID)
 
-    return cloud
+    # 変数操作用の接続
+    control_cloud = session.connect_cloud(PROJECT_ID)
+
+    # イベント監視専用の接続
+    event_cloud = session.connect_cloud(PROJECT_ID)
+
+    return control_cloud, event_cloud
+
+
+def stop_events():
+    global events, event_cloud
+
+    if events is not None:
+        try:
+            events.stop()
+        except Exception as e:
+            print("EVENT STOP ERROR:", repr(e), flush=True)
+
+    events = None
+    event_cloud = None
 
 
 @app.route("/")
@@ -48,16 +68,16 @@ def health():
 
 @app.route("/set_waiting", methods=["POST"])
 def set_waiting():
-    global cloud
+    global control_cloud
 
     try:
-        if cloud is None:
+        if control_cloud is None:
             connect_scratch()
 
-        current = cloud.get_var(CLOUD_VARIABLE)
+        current = control_cloud.get_var(CLOUD_VARIABLE)
 
         if str(current) == "0":
-            cloud.set_var(CLOUD_VARIABLE, "1")
+            control_cloud.set_var(CLOUD_VARIABLE, "1")
 
             return jsonify({
                 "status": "changed",
@@ -81,7 +101,8 @@ def set_waiting():
 @app.route("/start", methods=["POST"])
 def start():
     global processing, completed
-    global session, cloud, events, received_data
+    global session, control_cloud, event_cloud
+    global events, received_data
 
     with state_lock:
         if processing:
@@ -94,17 +115,17 @@ def start():
         received_data = []
 
     try:
+        print("Stopping old events...", flush=True)
+
+        stop_events()
+
         print("Connecting to Scratch...", flush=True)
 
         connect_scratch()
 
-        if events is not None:
-            try:
-                events.stop()
-            except Exception:
-                pass
+        print("Creating event listener...", flush=True)
 
-        events = cloud.events()
+        events = event_cloud.events()
         listener_ready = threading.Event()
 
         @events.event(thread=False)
@@ -147,15 +168,12 @@ def start():
                 "Cloud event listener did not start"
             )
 
-        print("CLOUD LISTENER READY", flush=True)
-
-        # 待機が0になるまで確認
         print("Waiting for cloud variable 0...", flush=True)
 
         wait_timeout = 60
         start_time = time.time()
 
-        while str(cloud.get_var(CLOUD_VARIABLE)) != "0":
+        while str(control_cloud.get_var(CLOUD_VARIABLE)) != "0":
             if time.time() - start_time > wait_timeout:
                 raise TimeoutError(
                     "Waiting variable did not become 0 within 60 seconds"
@@ -169,7 +187,7 @@ def start():
         time.sleep(0.1)
 
         # 送信開始指示
-        cloud.set_var(CLOUD_VARIABLE, "1")
+        control_cloud.set_var(CLOUD_VARIABLE, "1")
 
         print("WAITING SET TO 1", flush=True)
         print("RECEIVER STARTED", flush=True)
@@ -181,6 +199,8 @@ def start():
 
     except Exception as e:
         print("START ERROR:", repr(e), flush=True)
+
+        stop_events()
 
         with state_lock:
             processing = False
@@ -215,16 +235,12 @@ def data():
 
 @app.route("/finish", methods=["POST"])
 def finish():
-    global processing, events
+    global processing
 
     with state_lock:
         processing = False
 
-    if events is not None:
-        try:
-            events.stop()
-        except Exception:
-            pass
+    stop_events()
 
     return jsonify({
         "status": "finished"
