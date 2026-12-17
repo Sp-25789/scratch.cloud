@@ -21,6 +21,8 @@ event_cloud = None
 events = None
 
 received_data = []
+latest_data = {}
+combined_data = ""
 
 data_lock = threading.Lock()
 state_lock = threading.Lock()
@@ -97,6 +99,37 @@ def stop_events():
 
 
 # ==============================
+# 受信データ連結
+# ==============================
+
+def combine_received_data():
+    global combined_data
+
+    with data_lock:
+        # 通信1→通信2→通信3→通信4→通信5の順番
+        combined_data = "".join(
+            latest_data.get(variable, "")
+            for variable in DATA_VARIABLES
+        )
+
+        result = combined_data
+
+    print(
+        "COMBINED DATA:",
+        result,
+        flush=True
+    )
+
+    print(
+        "COMBINED LENGTH:",
+        len(result),
+        flush=True
+    )
+
+    return result
+
+
+# ==============================
 # 基本ページ
 # ==============================
 
@@ -158,7 +191,8 @@ def set_waiting():
 def start():
     global processing, completed
     global session, control_cloud, event_cloud
-    global events, received_data
+    global events, received_data, latest_data
+    global combined_data
 
     with state_lock:
         if processing:
@@ -169,6 +203,8 @@ def start():
 
     with data_lock:
         received_data = []
+        latest_data = {}
+        combined_data = ""
 
     try:
         print("Stopping old events...", flush=True)
@@ -204,13 +240,29 @@ def start():
 
             if variable in DATA_VARIABLES:
                 with data_lock:
+                    # 受信イベントの記録
                     received_data.append({
                         "variable": variable,
                         "value": value,
                         "timestamp": activity.timestamp
                     })
 
+                    # 各変数の最新データを保存
+                    latest_data[variable] = value
+
+                    print(
+                        "DATA SAVED:",
+                        variable,
+                        "LENGTH:",
+                        len(value),
+                        flush=True
+                    )
+
             elif variable == CLOUD_VARIABLE and value == "2":
+
+                # 受信データを順番に連結
+                combine_received_data()
+
                 with state_lock:
                     completed = True
                     processing = False
@@ -275,12 +327,14 @@ def start():
 def status():
     with data_lock:
         count = len(received_data)
+        combined_length = len(combined_data)
 
     with state_lock:
         return jsonify({
             "processing": processing,
             "completed": completed,
-            "received_count": count
+            "received_count": count,
+            "combined_length": combined_length
         })
 
 
@@ -293,7 +347,10 @@ def data():
     with data_lock:
         return jsonify({
             "count": len(received_data),
-            "data": received_data
+            "data": received_data,
+            "latest_data": latest_data,
+            "combined_data": combined_data,
+            "combined_length": len(combined_data)
         })
 
 
