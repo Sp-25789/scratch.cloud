@@ -1,3 +1,4 @@
 flask
 gunicorn
 scratchattach==2.2.7
+psutil
