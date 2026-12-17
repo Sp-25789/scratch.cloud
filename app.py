@@ -46,7 +46,6 @@ def health():
     return jsonify({"status": "ready"})
 
 
-# 待機が0なら1に変更する
 @app.route("/set_waiting", methods=["POST"])
 def set_waiting():
     global cloud
@@ -71,13 +70,14 @@ def set_waiting():
         })
 
     except Exception as e:
+        print("SET WAITING ERROR:", repr(e), flush=True)
+
         return jsonify({
             "status": "error",
             "message": str(e)
         }), 500
 
 
-# 受信開始
 @app.route("/start", methods=["POST"])
 def start():
     global processing, completed
@@ -94,6 +94,8 @@ def start():
         received_data = []
 
     try:
+        print("Connecting to Scratch...", flush=True)
+
         connect_scratch()
 
         if events is not None:
@@ -107,14 +109,23 @@ def start():
 
         @events.event(thread=False)
         def on_ready():
+            print("CLOUD LISTENER READY", flush=True)
             listener_ready.set()
 
         @events.event(thread=False)
         def on_set(activity):
             global processing, completed
 
+            print("CLOUD EVENT RECEIVED", flush=True)
+
             variable = activity.var
             value = str(activity.value)
+
+            print(
+                "VARIABLE:", variable,
+                "VALUE:", value,
+                flush=True
+            )
 
             if variable in DATA_VARIABLES:
                 with data_lock:
@@ -136,12 +147,16 @@ def start():
                 "Cloud event listener did not start"
             )
 
+        print("RECEIVER STARTED", flush=True)
+
         return jsonify({
             "status": "started",
             "message": "Receiver is ready"
         })
 
     except Exception as e:
+        print("START ERROR:", repr(e), flush=True)
+
         with state_lock:
             processing = False
 
@@ -151,7 +166,6 @@ def start():
         }), 500
 
 
-# 受信状況確認
 @app.route("/status")
 def status():
     with data_lock:
@@ -165,7 +179,6 @@ def status():
         })
 
 
-# 受信データ取得
 @app.route("/data")
 def data():
     with data_lock:
@@ -175,7 +188,6 @@ def data():
         })
 
 
-# 受信停止
 @app.route("/finish", methods=["POST"])
 def finish():
     global processing, events
