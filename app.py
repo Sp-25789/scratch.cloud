@@ -116,8 +116,6 @@ def start():
         def on_set(activity):
             global processing, completed
 
-            print("CLOUD EVENT RECEIVED", flush=True)
-
             variable = activity.var
             value = str(activity.value)
 
@@ -140,6 +138,8 @@ def start():
                     completed = True
                     processing = False
 
+                print("RECEIVING COMPLETED", flush=True)
+
         events.start()
 
         if not listener_ready.wait(timeout=10):
@@ -147,6 +147,31 @@ def start():
                 "Cloud event listener did not start"
             )
 
+        print("CLOUD LISTENER READY", flush=True)
+
+        # 待機が0になるまで確認
+        print("Waiting for cloud variable 0...", flush=True)
+
+        wait_timeout = 60
+        start_time = time.time()
+
+        while str(cloud.get_var(CLOUD_VARIABLE)) != "0":
+            if time.time() - start_time > wait_timeout:
+                raise TimeoutError(
+                    "Waiting variable did not become 0 within 60 seconds"
+                )
+
+            time.sleep(0.05)
+
+        print("WAITING VALUE IS 0", flush=True)
+
+        # 0になってから0.1秒待機
+        time.sleep(0.1)
+
+        # 送信開始指示
+        cloud.set_var(CLOUD_VARIABLE, "1")
+
+        print("WAITING SET TO 1", flush=True)
         print("RECEIVER STARTED", flush=True)
 
         return jsonify({
