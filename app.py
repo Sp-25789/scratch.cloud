@@ -1,4 +1,3 @@
-
 from flask import Flask, jsonify
 import os
 import scratchattach as sa
@@ -23,6 +22,8 @@ events = None
 received_data = []
 latest_data = {}
 combined_data = ""
+binary_data = ""
+binary_error = None
 
 data_lock = threading.Lock()
 state_lock = threading.Lock()
@@ -99,13 +100,40 @@ def stop_events():
 
 
 # ==============================
-# 受信データ連結
+# 16進数 → 2進数変換
+# ==============================
+
+def hex_to_binary(hex_string):
+    result = []
+
+    for character in hex_string:
+        try:
+            number = int(character, 16)
+
+            # 4ビットに変換
+            binary = format(number, "04b")
+
+            result.append(binary)
+
+        except ValueError:
+            raise ValueError(
+                f"16進数ではない文字を検出: {character}"
+            )
+
+    return "".join(result)
+
+
+# ==============================
+# 受信データ連結・変換
 # ==============================
 
 def combine_received_data():
     global combined_data
+    global binary_data
+    global binary_error
 
     with data_lock:
+
         # 通信1→通信2→通信3→通信4→通信5の順番
         combined_data = "".join(
             latest_data.get(variable, "")
@@ -113,6 +141,18 @@ def combine_received_data():
         )
 
         result = combined_data
+
+        # 2進数変換
+        try:
+            binary_data = hex_to_binary(combined_data)
+            binary_error = None
+
+        except ValueError as e:
+            binary_data = ""
+            binary_error = str(e)
+
+        converted_result = binary_data
+        error_result = binary_error
 
     print(
         "COMBINED DATA:",
@@ -125,6 +165,26 @@ def combine_received_data():
         len(result),
         flush=True
     )
+
+    if error_result is None:
+        print(
+            "BINARY DATA:",
+            converted_result,
+            flush=True
+        )
+
+        print(
+            "BINARY LENGTH:",
+            len(converted_result),
+            flush=True
+        )
+
+    else:
+        print(
+            "BINARY CONVERSION ERROR:",
+            error_result,
+            flush=True
+        )
 
     return result
 
@@ -192,7 +252,7 @@ def start():
     global processing, completed
     global session, control_cloud, event_cloud
     global events, received_data, latest_data
-    global combined_data
+    global combined_data, binary_data, binary_error
 
     with state_lock:
         if processing:
@@ -205,6 +265,8 @@ def start():
         received_data = []
         latest_data = {}
         combined_data = ""
+        binary_data = ""
+        binary_error = None
 
     try:
         print("Stopping old events...", flush=True)
@@ -260,7 +322,7 @@ def start():
 
             elif variable == CLOUD_VARIABLE and value == "2":
 
-                # 受信データを順番に連結
+                # 受信データを連結・2進数変換
                 combine_received_data()
 
                 with state_lock:
@@ -328,13 +390,15 @@ def status():
     with data_lock:
         count = len(received_data)
         combined_length = len(combined_data)
+        binary_length = len(binary_data)
 
     with state_lock:
         return jsonify({
             "processing": processing,
             "completed": completed,
             "received_count": count,
-            "combined_length": combined_length
+            "combined_length": combined_length,
+            "binary_length": binary_length
         })
 
 
@@ -350,7 +414,10 @@ def data():
             "data": received_data,
             "latest_data": latest_data,
             "combined_data": combined_data,
-            "combined_length": len(combined_data)
+            "combined_length": len(combined_data),
+            "binary_data": binary_data,
+            "binary_length": len(binary_data),
+            "binary_error": binary_error
         })
 
 
