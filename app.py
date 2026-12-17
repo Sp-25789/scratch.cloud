@@ -110,6 +110,14 @@ def start():
             listener_ready.set()
 
         @events.event(thread=False)
+        @events.event(thread=False)
+def on_set(activity):
+    print("CLOUD EVENT:", activity.var, activity.value)
+
+    global processing, completed
+
+    variable = activity.var
+    value = str(activity.value)
         def on_set(activity):
             global processing, completed
 
