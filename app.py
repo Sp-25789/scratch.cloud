@@ -267,6 +267,13 @@ def receiver_worker(startup_event):
 
             current = control_cloud.get_var(CLOUD_VARIABLE)
 
+            # ★ デバッグ表示
+            print(
+                "WAITING CHECK:",
+                repr(current),
+                flush=True
+            )
+
             if str(current) == "0":
                 print("WAITING VALUE IS 0", flush=True)
 
