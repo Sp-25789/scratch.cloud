@@ -14,11 +14,14 @@ DATA_VARIABLES = ["通信1", "通信2", "通信3", "通信4", "通信5"]
 
 processing = False
 completed = False
+listener_ready_state = False
+last_error = None
 
 session = None
 control_cloud = None
 event_cloud = None
 events = None
+receiver_thread = None
 
 received_data = []
 latest_data = {}
@@ -29,6 +32,8 @@ binary_error = None
 data_lock = threading.Lock()
 state_lock = threading.Lock()
 connection_lock = threading.Lock()
+
+stop_event = threading.Event()
 
 
 # ==============================
@@ -84,16 +89,12 @@ def connect_scratch():
                 "SCRATCH_USERNAME is not configured"
             )
 
-        # 既存セッションIDでログイン
         session = sa.login_by_id(
             session_id,
             username=username
         )
 
-        # 変数操作用の接続
         control_cloud = session.connect_cloud(PROJECT_ID)
-
-        # イベント監視用の接続
         event_cloud = session.connect_cloud(PROJECT_ID)
 
     print("SCRATCH LOGIN BY SESSION ID: SUCCESS", flush=True)
@@ -124,8 +125,7 @@ def hex_to_binary(hex_string):
     for character in hex_string:
         try:
             number = int(character, 16)
-            binary = format(number, "04b")
-            result.append(binary)
+            result.append(format(number, "04b"))
 
         except ValueError:
             raise ValueError(
@@ -150,8 +150,6 @@ def combine_received_data():
             for variable in DATA_VARIABLES
         )
 
-        result = combined_data
-
         try:
             binary_data = hex_to_binary(combined_data)
             binary_error = None
@@ -160,6 +158,7 @@ def combine_received_data():
             binary_data = ""
             binary_error = str(e)
 
+        result = combined_data
         converted_result = binary_data
         error_result = binary_error
 
@@ -173,6 +172,130 @@ def combine_received_data():
         print("BINARY CONVERSION ERROR:", error_result, flush=True)
 
     return result
+
+
+# ==============================
+# バックグラウンド受信処理
+# ==============================
+
+def receiver_worker(startup_event):
+    global processing, completed
+    global listener_ready_state, last_error
+    global events
+
+    try:
+        print("Connecting to Scratch...", flush=True)
+
+        connect_scratch()
+
+        if stop_event.is_set():
+            return
+
+        print("Creating event listener...", flush=True)
+
+        events = event_cloud.events()
+
+        listener_ready = threading.Event()
+
+        @events.event(thread=False)
+        def on_ready():
+            global listener_ready_state
+
+            print("CLOUD LISTENER READY", flush=True)
+
+            with state_lock:
+                listener_ready_state = True
+
+            listener_ready.set()
+            startup_event.set()
+
+        @events.event(thread=False)
+        def on_set(activity):
+            global processing, completed
+
+            variable = activity.var
+            value = str(activity.value)
+
+            print(
+                "VARIABLE:", variable,
+                "VALUE:", value,
+                flush=True
+            )
+
+            if variable in DATA_VARIABLES:
+                with data_lock:
+                    received_data.append({
+                        "variable": variable,
+                        "value": value,
+                        "timestamp": activity.timestamp
+                    })
+
+                    latest_data[variable] = value
+
+                    print(
+                        "DATA SAVED:",
+                        variable,
+                        "LENGTH:",
+                        len(value),
+                        flush=True
+                    )
+
+            elif variable == CLOUD_VARIABLE and value == "2":
+                combine_received_data()
+
+                with state_lock:
+                    completed = True
+                    processing = False
+
+                print("RECEIVING COMPLETED", flush=True)
+
+        events.start()
+
+        if not listener_ready.wait(timeout=15):
+            raise TimeoutError(
+                "Cloud event listener did not start within 15 seconds"
+            )
+
+        print("Waiting for cloud variable 0...", flush=True)
+
+        # 0になるまでバックグラウンドで監視
+        while not stop_event.is_set():
+
+            with state_lock:
+                if completed:
+                    break
+
+            current = control_cloud.get_var(CLOUD_VARIABLE)
+
+            if str(current) == "0":
+                print("WAITING VALUE IS 0", flush=True)
+
+                # 0になってから0.1秒待機
+                time.sleep(0.1)
+
+                if stop_event.is_set():
+                    break
+
+                control_cloud.set_var(CLOUD_VARIABLE, "1")
+
+                print("WAITING SET TO 1", flush=True)
+                print("RECEIVER STARTED", flush=True)
+
+                break
+
+            time.sleep(0.05)
+
+    except Exception as e:
+        print("RECEIVER WORKER ERROR:", repr(e), flush=True)
+
+        with state_lock:
+            last_error = str(e)
+            processing = False
+            listener_ready_state = False
+
+        startup_event.set()
+
+        stop_events()
 
 
 # ==============================
@@ -236,16 +359,24 @@ def set_waiting():
 @app.route("/start", methods=["POST"])
 def start():
     global processing, completed
-    global session, control_cloud, event_cloud
-    global events, received_data, latest_data
+    global listener_ready_state, last_error
+    global received_data, latest_data
     global combined_data, binary_data, binary_error
+    global receiver_thread
 
     with state_lock:
         if processing:
-            return jsonify({"status": "busy"}), 409
+            return jsonify({
+                "status": "busy",
+                "message": "Receiver is already running"
+            }), 409
 
         processing = True
         completed = False
+        listener_ready_state = False
+        last_error = None
+
+    stop_event.clear()
 
     with data_lock:
         received_data = []
@@ -254,111 +385,40 @@ def start():
         binary_data = ""
         binary_error = None
 
-    try:
-        print("Stopping old events...", flush=True)
-        stop_events()
+    print("Starting receiver in background...", flush=True)
 
-        print("Connecting to Scratch...", flush=True)
-        connect_scratch()
+    stop_events()
 
-        print("Creating event listener...", flush=True)
+    startup_event = threading.Event()
 
-        events = event_cloud.events()
-        listener_ready = threading.Event()
+    receiver_thread = threading.Thread(
+        target=receiver_worker,
+        args=(startup_event,),
+        daemon=True
+    )
 
-        @events.event(thread=False)
-        def on_ready():
-            print("CLOUD LISTENER READY", flush=True)
-            listener_ready.set()
+    receiver_thread.start()
 
-        @events.event(thread=False)
-        def on_set(activity):
-            global processing, completed
+    # 準備完了を最大20秒待つ
+    startup_event.wait(timeout=20)
 
-            variable = activity.var
-            value = str(activity.value)
+    with state_lock:
+        if last_error is not None:
+            return jsonify({
+                "status": "error",
+                "message": last_error
+            }), 500
 
-            print(
-                "VARIABLE:", variable,
-                "VALUE:", value,
-                flush=True
-            )
+        if listener_ready_state:
+            return jsonify({
+                "status": "started",
+                "message": "Receiver is ready"
+            })
 
-            if variable in DATA_VARIABLES:
-                with data_lock:
-                    received_data.append({
-                        "variable": variable,
-                        "value": value,
-                        "timestamp": activity.timestamp
-                    })
-
-                    latest_data[variable] = value
-
-                    print(
-                        "DATA SAVED:",
-                        variable,
-                        "LENGTH:",
-                        len(value),
-                        flush=True
-                    )
-
-            elif variable == CLOUD_VARIABLE and value == "2":
-                combine_received_data()
-
-                with state_lock:
-                    completed = True
-                    processing = False
-
-                print("RECEIVING COMPLETED", flush=True)
-
-        events.start()
-
-        if not listener_ready.wait(timeout=10):
-            raise TimeoutError(
-                "Cloud event listener did not start"
-            )
-
-        print("Waiting for cloud variable 0...", flush=True)
-
-        wait_timeout = 60
-        start_time = time.time()
-
-        while str(control_cloud.get_var(CLOUD_VARIABLE)) != "0":
-            if time.time() - start_time > wait_timeout:
-                raise TimeoutError(
-                    "Waiting variable did not become 0 within 60 seconds"
-                )
-
-            time.sleep(0.05)
-
-        print("WAITING VALUE IS 0", flush=True)
-
-        # 0になってから0.1秒待機
-        time.sleep(0.1)
-
-        # 送信開始指示
-        control_cloud.set_var(CLOUD_VARIABLE, "1")
-
-        print("WAITING SET TO 1", flush=True)
-        print("RECEIVER STARTED", flush=True)
-
-        return jsonify({
-            "status": "started",
-            "message": "Receiver is ready"
-        })
-
-    except Exception as e:
-        print("START ERROR:", repr(e), flush=True)
-
-        stop_events()
-
-        with state_lock:
-            processing = False
-
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
+    return jsonify({
+        "status": "starting",
+        "message": "Scratch connection is still starting"
+    }), 202
 
 
 # ==============================
@@ -376,9 +436,11 @@ def status():
         return jsonify({
             "processing": processing,
             "completed": completed,
+            "listener_ready": listener_ready_state,
             "received_count": count,
             "combined_length": combined_length,
-            "binary_length": binary_length
+            "binary_length": binary_length,
+            "error": last_error
         })
 
 
@@ -407,12 +469,17 @@ def data():
 
 @app.route("/finish", methods=["POST"])
 def finish():
-    global processing
+    global processing, listener_ready_state
+
+    stop_event.set()
 
     with state_lock:
         processing = False
+        listener_ready_state = False
 
     stop_events()
+
+    print("RECEIVER FINISHED", flush=True)
 
     return jsonify({
         "status": "finished"
