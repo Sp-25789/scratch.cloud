@@ -1,3 +1,4 @@
+
 from flask import Flask, jsonify
 import os
 import scratchattach as sa
@@ -37,7 +38,6 @@ connection_lock = threading.Lock()
 def get_memory_usage():
     process = psutil.Process(os.getpid())
     memory = process.memory_info().rss
-
     return round(memory / 1024 / 1024, 2)
 
 
@@ -45,13 +45,11 @@ def memory_monitor():
     while True:
         try:
             memory = get_memory_usage()
-
             print(
                 f"MEMORY USAGE: {memory} MB "
                 f"(PID: {os.getpid()})",
                 flush=True
             )
-
         except Exception as e:
             print("MEMORY MONITOR ERROR:", repr(e), flush=True)
 
@@ -72,16 +70,33 @@ memory_thread.start()
 def connect_scratch():
     global session, control_cloud, event_cloud
 
-    username = os.environ["SCRATCH_USERNAME"]
-    password = os.environ["SCRATCH_PASSWORD"]
+    with connection_lock:
+        session_id = os.environ.get("SCRATCH_SESSION_ID")
+        username = os.environ.get("SCRATCH_USERNAME")
 
-    session = sa.login(username, password)
+        if not session_id:
+            raise RuntimeError(
+                "SCRATCH_SESSION_ID is not configured"
+            )
 
-    # 変数操作用の接続
-    control_cloud = session.connect_cloud(PROJECT_ID)
+        if not username:
+            raise RuntimeError(
+                "SCRATCH_USERNAME is not configured"
+            )
 
-    # イベント監視専用の接続
-    event_cloud = session.connect_cloud(PROJECT_ID)
+        # 既存セッションIDでログイン
+        session = sa.login_by_id(
+            session_id,
+            username=username
+        )
+
+        # 変数操作用の接続
+        control_cloud = session.connect_cloud(PROJECT_ID)
+
+        # イベント監視用の接続
+        event_cloud = session.connect_cloud(PROJECT_ID)
+
+    print("SCRATCH LOGIN BY SESSION ID: SUCCESS", flush=True)
 
     return control_cloud, event_cloud
 
@@ -109,10 +124,7 @@ def hex_to_binary(hex_string):
     for character in hex_string:
         try:
             number = int(character, 16)
-
-            # 4ビットに変換
             binary = format(number, "04b")
-
             result.append(binary)
 
         except ValueError:
@@ -133,8 +145,6 @@ def combine_received_data():
     global binary_error
 
     with data_lock:
-
-        # 通信1→通信2→通信3→通信4→通信5の順番
         combined_data = "".join(
             latest_data.get(variable, "")
             for variable in DATA_VARIABLES
@@ -142,7 +152,6 @@ def combine_received_data():
 
         result = combined_data
 
-        # 2進数変換
         try:
             binary_data = hex_to_binary(combined_data)
             binary_error = None
@@ -154,37 +163,14 @@ def combine_received_data():
         converted_result = binary_data
         error_result = binary_error
 
-    print(
-        "COMBINED DATA:",
-        result,
-        flush=True
-    )
-
-    print(
-        "COMBINED LENGTH:",
-        len(result),
-        flush=True
-    )
+    print("COMBINED DATA:", result, flush=True)
+    print("COMBINED LENGTH:", len(result), flush=True)
 
     if error_result is None:
-        print(
-            "BINARY DATA:",
-            converted_result,
-            flush=True
-        )
-
-        print(
-            "BINARY LENGTH:",
-            len(converted_result),
-            flush=True
-        )
-
+        print("BINARY DATA:", converted_result, flush=True)
+        print("BINARY LENGTH:", len(converted_result), flush=True)
     else:
-        print(
-            "BINARY CONVERSION ERROR:",
-            error_result,
-            flush=True
-        )
+        print("BINARY CONVERSION ERROR:", error_result, flush=True)
 
     return result
 
@@ -270,11 +256,9 @@ def start():
 
     try:
         print("Stopping old events...", flush=True)
-
         stop_events()
 
         print("Connecting to Scratch...", flush=True)
-
         connect_scratch()
 
         print("Creating event listener...", flush=True)
@@ -302,14 +286,12 @@ def start():
 
             if variable in DATA_VARIABLES:
                 with data_lock:
-                    # 受信イベントの記録
                     received_data.append({
                         "variable": variable,
                         "value": value,
                         "timestamp": activity.timestamp
                     })
 
-                    # 各変数の最新データを保存
                     latest_data[variable] = value
 
                     print(
@@ -321,8 +303,6 @@ def start():
                     )
 
             elif variable == CLOUD_VARIABLE and value == "2":
-
-                # 受信データを連結・2進数変換
                 combine_received_data()
 
                 with state_lock:
