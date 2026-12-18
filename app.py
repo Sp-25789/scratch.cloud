@@ -258,7 +258,6 @@ def receiver_worker(startup_event):
 
         print("Waiting for cloud variable 0...", flush=True)
 
-        # 0になるまでバックグラウンドで監視
         while not stop_event.is_set():
 
             with state_lock:
@@ -267,7 +266,6 @@ def receiver_worker(startup_event):
 
             current = control_cloud.get_var(CLOUD_VARIABLE)
 
-            # ★ デバッグ表示
             print(
                 "WAITING CHECK:",
                 repr(current),
@@ -277,7 +275,6 @@ def receiver_worker(startup_event):
             if str(current) == "0":
                 print("WAITING VALUE IS 0", flush=True)
 
-                # 0になってから0.1秒待機
                 time.sleep(0.1)
 
                 if stop_event.is_set():
@@ -321,6 +318,45 @@ def health():
         "memory_mb": get_memory_usage(),
         "pid": os.getpid()
     })
+
+
+# ==============================
+# Renderからの書き込みテスト
+# ==============================
+
+@app.route("/test_write", methods=["POST"])
+def test_write():
+    try:
+        if control_cloud is None:
+            connect_scratch()
+
+        print("TEST WRITE: sending 0", flush=True)
+
+        control_cloud.set_var(CLOUD_VARIABLE, "0")
+
+        time.sleep(1)
+
+        result = control_cloud.get_var(CLOUD_VARIABLE)
+
+        print(
+            "TEST WRITE RESULT:",
+            repr(result),
+            flush=True
+        )
+
+        return jsonify({
+            "status": "success",
+            "written": "0",
+            "read_back": str(result)
+        })
+
+    except Exception as e:
+        print("TEST WRITE ERROR:", repr(e), flush=True)
+
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
 
 
 # ==============================
@@ -406,7 +442,6 @@ def start():
 
     receiver_thread.start()
 
-    # 準備完了を最大20秒待つ
     startup_event.wait(timeout=20)
 
     with state_lock:
