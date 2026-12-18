@@ -321,7 +321,7 @@ def health():
 
 
 # ==============================
-# Renderからの書き込みテスト
+# クラウド書き込み・履歴確認テスト
 # ==============================
 
 @app.route("/test_write", methods=["POST"])
@@ -330,24 +330,126 @@ def test_write():
         if control_cloud is None:
             connect_scratch()
 
+        print("TEST WRITE: checking previous history", flush=True)
+
+        before_logs = control_cloud.logs(
+            filter_by_var_named=CLOUD_VARIABLE,
+            limit=20
+        )
+
+        if not isinstance(before_logs, list):
+            raise RuntimeError(
+                f"Could not read previous cloud logs: {before_logs}"
+            )
+
+        before_timestamp = (
+            before_logs[0].timestamp
+            if before_logs else None
+        )
+
+        print(
+            "TEST WRITE: previous timestamp:",
+            repr(before_timestamp),
+            flush=True
+        )
+
         print("TEST WRITE: sending 0", flush=True)
 
         control_cloud.set_var(CLOUD_VARIABLE, "0")
 
-        time.sleep(1)
+        print("TEST WRITE: waiting for cloud history", flush=True)
 
-        result = control_cloud.get_var(CLOUD_VARIABLE)
+        confirmed_activity = None
+        latest_activity = None
 
-        print(
-            "TEST WRITE RESULT:",
-            repr(result),
-            flush=True
-        )
+        for attempt in range(10):
+            time.sleep(1)
+
+            logs = control_cloud.logs(
+                filter_by_var_named=CLOUD_VARIABLE,
+                limit=20
+            )
+
+            if not isinstance(logs, list):
+                raise RuntimeError(
+                    f"Could not read cloud logs: {logs}"
+                )
+
+            if logs:
+                latest_activity = logs[0]
+
+                print(
+                    "TEST WRITE HISTORY:",
+                    "value =", repr(latest_activity.value),
+                    "username =", repr(latest_activity.username),
+                    "timestamp =", repr(latest_activity.timestamp),
+                    flush=True
+                )
+
+                for activity in logs:
+                    if str(activity.value) != "0":
+                        continue
+
+                    if activity.timestamp == before_timestamp:
+                        continue
+
+                    confirmed_activity = activity
+                    break
+
+                if confirmed_activity is not None:
+                    break
+
+            print(
+                "TEST WRITE: history check",
+                attempt + 1,
+                "/ 10",
+                flush=True
+            )
+
+        history_confirmed = confirmed_activity is not None
+
+        if history_confirmed:
+            print(
+                "TEST WRITE: CLOUD HISTORY CONFIRMED",
+                flush=True
+            )
+
+            print(
+                "TEST WRITE: username:",
+                repr(confirmed_activity.username),
+                flush=True
+            )
+        else:
+            print(
+                "TEST WRITE: CLOUD HISTORY NOT CONFIRMED",
+                flush=True
+            )
 
         return jsonify({
-            "status": "success",
+            "status": "checked",
+            "write_call": "completed",
             "written": "0",
-            "read_back": str(result)
+            "history_confirmed": history_confirmed,
+            "history_value": (
+                str(confirmed_activity.value)
+                if history_confirmed else None
+            ),
+            "history_username": (
+                confirmed_activity.username
+                if history_confirmed else None
+            ),
+            "history_timestamp": (
+                confirmed_activity.timestamp
+                if history_confirmed else None
+            ),
+            "latest_history_value": (
+                str(latest_activity.value)
+                if latest_activity is not None else None
+            ),
+            "latest_history_username": (
+                latest_activity.username
+                if latest_activity is not None else None
+            )
         })
 
     except Exception as e:
