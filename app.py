@@ -332,14 +332,18 @@ def health():
 
 @app.route("/test_write", methods=["POST"])
 def test_write():
+    diagnostic_events = None
+    event_ready = threading.Event()
+    write_event = threading.Event()
+    received_activity = {}
+    send_result = None
+    websocket_connected = None
+
     try:
         if control_cloud is None:
             connect_scratch()
 
-        print(
-            "TEST WRITE: checking previous history",
-            flush=True
-        )
+        print("TEST WRITE: checking previous history", flush=True)
 
         before_logs = control_cloud.logs(
             filter_by_var_named=CLOUD_VARIABLE,
@@ -356,31 +360,45 @@ def test_write():
             default=0
         )
 
-        print(
-            "TEST WRITE: previous timestamp:",
-            repr(before_timestamp),
-            flush=True
-        )
-
+        print("TEST WRITE: previous timestamp:", repr(before_timestamp), flush=True)
         print("TEST WRITE: cloud class:", type(control_cloud).__name__, flush=True)
         print("TEST WRITE: project id:", repr(control_cloud.project_id), flush=True)
         print("TEST WRITE: cloud host:", repr(control_cloud.cloud_host), flush=True)
         print("TEST WRITE: username:", repr(getattr(control_cloud, "username", None)), flush=True)
         print("TEST WRITE: session attached:", control_cloud._session is not None, flush=True)
-        print("TEST WRITE: active before send:", repr(control_cloud.active_connection), flush=True)
 
-        # scratchattach内部の送信処理をRenderログへ出力する診断
-        print("TEST WRITE: inspecting set_var implementation", flush=True)
-        try:
-            set_var_source = inspect.getsource(type(control_cloud).set_var)
-            print("SET_VAR SOURCE BEGIN", flush=True)
-            print(set_var_source, flush=True)
-            print("SET_VAR SOURCE END", flush=True)
-        except Exception as source_error:
-            print("SET_VAR SOURCE ERROR:", repr(source_error), flush=True)
+        # 送信とは別のWebSocketで、Scratchから返ってくる更新イベントを監視する
+        print("TEST WRITE: starting temporary cloud event listener", flush=True)
+        diagnostic_events = control_cloud.events()
+
+        @diagnostic_events.event(thread=False)
+        def on_ready():
+            print("TEST WRITE EVENT: listener ready", flush=True)
+            event_ready.set()
+
+        @diagnostic_events.event(thread=False)
+        def on_set(activity):
+            variable = str(activity.var)
+            value = str(activity.value)
+            print(
+                "TEST WRITE EVENT: received",
+                "variable=", repr(variable),
+                "value=", repr(value),
+                "timestamp=", repr(activity.timestamp),
+                flush=True
+            )
+            if variable.removeprefix("☁ ") == CLOUD_VARIABLE and value == "0":
+                received_activity["variable"] = variable
+                received_activity["value"] = value
+                received_activity["timestamp"] = activity.timestamp
+                write_event.set()
+
+        diagnostic_events.start()
+
+        if not event_ready.wait(timeout=15):
+            raise TimeoutError("Temporary cloud event listener did not become ready")
 
         print("TEST WRITE: sending 0", flush=True)
-
         send_result = control_cloud.set_var(CLOUD_VARIABLE, "0")
 
         websocket_connected = getattr(
@@ -388,30 +406,26 @@ def test_write():
             "connected",
             None
         )
+
         print("TEST WRITE: set_var return:", repr(send_result), flush=True)
-        print("TEST WRITE: active after send:", repr(control_cloud.active_connection), flush=True)
+        print("TEST WRITE: active connection:", repr(control_cloud.active_connection), flush=True)
         print("TEST WRITE: websocket connected:", repr(websocket_connected), flush=True)
         print("TEST WRITE: last_var_set:", repr(getattr(control_cloud, "last_var_set", None)), flush=True)
+        print("TEST WRITE: waiting up to 10 seconds for echoed cloud event", flush=True)
 
-        print(
-            "TEST WRITE: waiting for NEW cloud history",
-            flush=True
-        )
+        event_confirmed = write_event.wait(timeout=10)
+        print("TEST WRITE: websocket event confirmed:", event_confirmed, flush=True)
 
         confirmed_activity = None
-
         for attempt in range(10):
             time.sleep(1)
-
             logs = control_cloud.logs(
                 filter_by_var_named=CLOUD_VARIABLE,
                 limit=20
             )
 
             if not isinstance(logs, list):
-                raise RuntimeError(
-                    f"Could not read cloud logs: {logs}"
-                )
+                raise RuntimeError(f"Could not read cloud logs: {logs}")
 
             for activity in logs:
                 if (
@@ -424,54 +438,54 @@ def test_write():
             if confirmed_activity is not None:
                 break
 
-            print(
-                "TEST WRITE: no new 0 found",
-                attempt + 1,
-                "/ 10",
-                flush=True
-            )
+            print("TEST WRITE: no new 0 found", attempt + 1, "/ 10", flush=True)
 
-        if confirmed_activity is None:
-            print(
-                "TEST WRITE: NEW 0 NOT CONFIRMED",
-                flush=True
-            )
-
+        if confirmed_activity is not None:
+            print("TEST WRITE: NEW 0 CONFIRMED IN HISTORY", flush=True)
             return jsonify({
-                "status": "failed",
+                "status": "success",
                 "written": "0",
-                "history_confirmed": False,
+                "history_confirmed": True,
+                "websocket_event_confirmed": event_confirmed,
+                "websocket_event": received_activity,
+                "history_value": str(confirmed_activity.value),
+                "history_username": confirmed_activity.username,
+                "history_timestamp": confirmed_activity.timestamp,
+                "previous_timestamp": before_timestamp,
                 "set_var_return": repr(send_result),
                 "active_connection": bool(control_cloud.active_connection),
-                "websocket_connected": websocket_connected,
-                "message": "No new cloud history entry for 0"
-            }), 500
+                "websocket_connected": websocket_connected
+            })
 
-        print(
-            "TEST WRITE: NEW 0 CONFIRMED",
-            flush=True
-        )
-
+        print("TEST WRITE: NEW 0 NOT CONFIRMED IN HISTORY", flush=True)
         return jsonify({
-            "status": "success",
+            "status": "failed",
             "written": "0",
-            "history_confirmed": True,
-            "history_value": str(confirmed_activity.value),
-            "history_username": confirmed_activity.username,
-            "history_timestamp": confirmed_activity.timestamp,
-            "previous_timestamp": before_timestamp,
+            "history_confirmed": False,
+            "websocket_event_confirmed": event_confirmed,
+            "websocket_event": received_activity,
             "set_var_return": repr(send_result),
             "active_connection": bool(control_cloud.active_connection),
-            "websocket_connected": websocket_connected
-        })
+            "websocket_connected": websocket_connected,
+            "message": "No new cloud history entry for 0"
+        }), 500
 
     except Exception as e:
         print("TEST WRITE ERROR:", repr(e), flush=True)
-
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": str(e),
+            "websocket_event_confirmed": write_event.is_set(),
+            "websocket_event": received_activity
         }), 500
+
+    finally:
+        if diagnostic_events is not None:
+            try:
+                diagnostic_events.stop()
+                print("TEST WRITE: temporary event listener stopped", flush=True)
+            except Exception as stop_error:
+                print("TEST WRITE: event listener stop error:", repr(stop_error), flush=True)
 
 
 # ==============================
