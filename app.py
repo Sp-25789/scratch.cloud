@@ -5,6 +5,7 @@ import scratchattach as sa
 import threading
 import time
 import psutil
+import inspect
 from importlib.metadata import version, PackageNotFoundError
 
 try:
@@ -367,6 +368,16 @@ def test_write():
         print("TEST WRITE: username:", repr(getattr(control_cloud, "username", None)), flush=True)
         print("TEST WRITE: session attached:", control_cloud._session is not None, flush=True)
         print("TEST WRITE: active before send:", repr(control_cloud.active_connection), flush=True)
+
+        # scratchattach内部の送信処理をRenderログへ出力する診断
+        print("TEST WRITE: inspecting set_var implementation", flush=True)
+        try:
+            set_var_source = inspect.getsource(type(control_cloud).set_var)
+            print("SET_VAR SOURCE BEGIN", flush=True)
+            print(set_var_source, flush=True)
+            print("SET_VAR SOURCE END", flush=True)
+        except Exception as source_error:
+            print("SET_VAR SOURCE ERROR:", repr(source_error), flush=True)
 
         print("TEST WRITE: sending 0", flush=True)
 
