@@ -339,10 +339,11 @@ def check_session():
 
         expected_username = os.environ.get("SCRATCH_USERNAME")
 
-        print("SESSION CHECK: running session.update()", flush=True)
+        print("SESSION CHECK: connecting linked user", flush=True)
 
-        update_result = session.update()
-        actual_username = getattr(session, "username", None)
+        linked_user = session.connect_linked_user()
+        update_result = linked_user.update()
+        actual_username = getattr(linked_user, "username", None)
 
         username_matches = (
             actual_username == expected_username
@@ -350,8 +351,8 @@ def check_session():
             else False
         )
 
-        print("SESSION CHECK: update result:", repr(update_result), flush=True)
-        print("SESSION CHECK: username:", repr(actual_username), flush=True)
+        print("SESSION CHECK: user update result:", repr(update_result), flush=True)
+        print("SESSION CHECK: linked username:", repr(actual_username), flush=True)
         print("SESSION CHECK: username matches:", username_matches, flush=True)
 
         return jsonify({
