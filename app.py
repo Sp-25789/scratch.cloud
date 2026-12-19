@@ -5,7 +5,12 @@ import scratchattach as sa
 import threading
 import time
 import psutil
-print("SCRATCHATTACH VERSION:", sa.__version__ if hasattr(sa, "__version__") else "unknown", flush=True)
+from importlib.metadata import version, PackageNotFoundError
+
+try:
+    print("SCRATCHATTACH VERSION:", version("scratchattach"), flush=True)
+except PackageNotFoundError:
+    print("SCRATCHATTACH VERSION: unknown", flush=True)
 app = Flask(__name__)
 
 PROJECT_ID = "1451874048"
@@ -356,9 +361,26 @@ def test_write():
             flush=True
         )
 
+        print("TEST WRITE: cloud class:", type(control_cloud).__name__, flush=True)
+        print("TEST WRITE: project id:", repr(control_cloud.project_id), flush=True)
+        print("TEST WRITE: cloud host:", repr(control_cloud.cloud_host), flush=True)
+        print("TEST WRITE: username:", repr(getattr(control_cloud, "username", None)), flush=True)
+        print("TEST WRITE: session attached:", control_cloud._session is not None, flush=True)
+        print("TEST WRITE: active before send:", repr(control_cloud.active_connection), flush=True)
+
         print("TEST WRITE: sending 0", flush=True)
 
-        control_cloud.set_var(CLOUD_VARIABLE, "0")
+        send_result = control_cloud.set_var(CLOUD_VARIABLE, "0")
+
+        websocket_connected = getattr(
+            getattr(control_cloud, "websocket", None),
+            "connected",
+            None
+        )
+        print("TEST WRITE: set_var return:", repr(send_result), flush=True)
+        print("TEST WRITE: active after send:", repr(control_cloud.active_connection), flush=True)
+        print("TEST WRITE: websocket connected:", repr(websocket_connected), flush=True)
+        print("TEST WRITE: last_var_set:", repr(getattr(control_cloud, "last_var_set", None)), flush=True)
 
         print(
             "TEST WRITE: waiting for NEW cloud history",
@@ -408,6 +430,9 @@ def test_write():
                 "status": "failed",
                 "written": "0",
                 "history_confirmed": False,
+                "set_var_return": repr(send_result),
+                "active_connection": bool(control_cloud.active_connection),
+                "websocket_connected": websocket_connected,
                 "message": "No new cloud history entry for 0"
             }), 500
 
@@ -423,7 +448,10 @@ def test_write():
             "history_value": str(confirmed_activity.value),
             "history_username": confirmed_activity.username,
             "history_timestamp": confirmed_activity.timestamp,
-            "previous_timestamp": before_timestamp
+            "previous_timestamp": before_timestamp,
+            "set_var_return": repr(send_result),
+            "active_connection": bool(control_cloud.active_connection),
+            "websocket_connected": websocket_connected
         })
 
     except Exception as e:
