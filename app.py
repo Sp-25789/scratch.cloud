@@ -5,7 +5,7 @@ import scratchattach as sa
 import threading
 import time
 import psutil
-
+print("SCRATCHATTACH VERSION:", sa.__version__ if hasattr(sa, "__version__") else "unknown", flush=True)
 app = Flask(__name__)
 
 PROJECT_ID = "1451874048"
