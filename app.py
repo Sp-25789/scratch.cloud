@@ -6,6 +6,7 @@ import threading
 import time
 import psutil
 import inspect
+import requests
 from importlib.metadata import version, PackageNotFoundError
 
 try:
@@ -324,6 +325,114 @@ def health():
         "memory_mb": get_memory_usage(),
         "pid": os.getpid()
     })
+
+
+# ==============================
+# Scratchログイン状態確認
+# ==============================
+
+@app.route("/check_session", methods=["GET"])
+def check_session():
+    try:
+        if session is None:
+            connect_scratch()
+
+        session_id = os.environ.get("SCRATCH_SESSION_ID")
+        expected_username = os.environ.get("SCRATCH_USERNAME")
+
+        if not session_id:
+            raise RuntimeError("SCRATCH_SESSION_ID is not configured")
+
+        print("SESSION CHECK: requesting Scratch /session/", flush=True)
+
+        response = requests.get(
+            "https://scratch.mit.edu/session/",
+            cookies={"scratchsessionsid": session_id},
+            headers={
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": "https://scratch.mit.edu/"
+            },
+            timeout=15
+        )
+
+        print(
+            "SESSION CHECK: HTTP status:",
+            response.status_code,
+            flush=True
+        )
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+
+        if not isinstance(payload, dict):
+            return jsonify({
+                "status": "invalid_response",
+                "http_status": response.status_code,
+                "content_type": response.headers.get("Content-Type"),
+                "message": "Scratch /session/ did not return JSON"
+            }), 502
+
+        user_data = payload.get("user")
+
+        if not isinstance(user_data, dict):
+            print("SESSION CHECK: no authenticated user returned", flush=True)
+            return jsonify({
+                "status": "not_authenticated",
+                "http_status": response.status_code,
+                "expected_username": expected_username,
+                "user_found": False
+            }), 401
+
+        actual_username = user_data.get("username")
+        actual_user_id = user_data.get("id")
+        token_present = bool(user_data.get("token"))
+        username_matches = (
+            str(actual_username).lower()
+            == str(expected_username).lower()
+        ) if expected_username and actual_username else False
+
+        print(
+            "SESSION CHECK: actual username:",
+            repr(actual_username),
+            flush=True
+        )
+        print(
+            "SESSION CHECK: username matches:",
+            username_matches,
+            flush=True
+        )
+        print(
+            "SESSION CHECK: token present:",
+            token_present,
+            flush=True
+        )
+
+        return jsonify({
+            "status": "authenticated" if username_matches else "username_mismatch",
+            "http_status": response.status_code,
+            "expected_username": expected_username,
+            "actual_username": actual_username,
+            "user_id": actual_user_id,
+            "username_matches": username_matches,
+            "token_present": token_present,
+            "banned": user_data.get("banned")
+        })
+
+    except requests.RequestException as e:
+        print("SESSION CHECK REQUEST ERROR:", repr(e), flush=True)
+        return jsonify({
+            "status": "request_error",
+            "message": str(e)
+        }), 502
+
+    except Exception as e:
+        print("SESSION CHECK ERROR:", repr(e), flush=True)
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
 
 
 # ==============================
