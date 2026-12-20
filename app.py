@@ -445,7 +445,32 @@ def test_write():
             raise TimeoutError("Temporary cloud event listener did not become ready")
 
         print("TEST WRITE: sending 0", flush=True)
-        send_result = control_cloud.set_var(CLOUD_VARIABLE, "0")
+
+        # set_var() が実際に送るパケットを記録する。
+        # セッションIDやCookieは記録しない。
+        sent_packets = []
+        original_send_packet = control_cloud._send_packet
+
+        def capture_send_packet(packet):
+            sent_packets.append(dict(packet))
+            print(
+                "TEST WRITE: OUTGOING PACKET:",
+                repr({
+                    "method": packet.get("method"),
+                    "name": packet.get("name"),
+                    "value": packet.get("value"),
+                    "user": packet.get("user"),
+                    "project_id": packet.get("project_id")
+                }),
+                flush=True
+            )
+            return original_send_packet(packet)
+
+        control_cloud._send_packet = capture_send_packet
+        try:
+            send_result = control_cloud.set_var(CLOUD_VARIABLE, "0")
+        finally:
+            control_cloud._send_packet = original_send_packet
 
         websocket_connected = getattr(
             getattr(control_cloud, "websocket", None),
@@ -499,6 +524,7 @@ def test_write():
                 "history_timestamp": confirmed_activity.timestamp,
                 "previous_timestamp": before_timestamp,
                 "set_var_return": repr(send_result),
+                "outgoing_packet": sent_packets[-1] if sent_packets else None,
                 "active_connection": bool(control_cloud.active_connection),
                 "websocket_connected": websocket_connected
             })
@@ -511,6 +537,7 @@ def test_write():
             "websocket_event_confirmed": event_confirmed,
             "websocket_event": received_activity,
             "set_var_return": repr(send_result),
+            "outgoing_packet": sent_packets[-1] if sent_packets else None,
             "active_connection": bool(control_cloud.active_connection),
             "websocket_connected": websocket_connected,
             "message": "No new cloud history entry for 0"
