@@ -5,8 +5,6 @@ import scratchattach as sa
 import threading
 import time
 import psutil
-import inspect
-import requests
 from importlib.metadata import version, PackageNotFoundError
 
 try:
@@ -39,6 +37,8 @@ binary_error = None
 data_lock = threading.Lock()
 state_lock = threading.Lock()
 connection_lock = threading.Lock()
+cloud_write_lock = threading.Lock()
+last_write_result = None
 
 stop_event = threading.Event()
 
@@ -120,6 +120,99 @@ def stop_events():
 
     events = None
     event_cloud = None
+
+
+# ==============================
+# 旧コードと同じ方式でクラウド変数を書き込む
+# ==============================
+
+def write_cloud_variable(variable, value, verify_timeout=5):
+    """set_var()で送信し、クラウド履歴で反映を確認する。"""
+    global control_cloud, last_write_result
+
+    value = str(value)
+
+    with cloud_write_lock:
+        if control_cloud is None:
+            connect_scratch()
+
+        before_timestamp = 0
+        history_before_error = None
+
+        try:
+            before_logs = control_cloud.logs(
+                filter_by_var_named=variable,
+                limit=20
+            )
+            if isinstance(before_logs, list):
+                before_timestamp = max(
+                    (log.timestamp for log in before_logs),
+                    default=0
+                )
+            else:
+                history_before_error = repr(before_logs)
+        except Exception as e:
+            history_before_error = repr(e)
+
+        # 重要：旧コードと同じ scratchattach の set_var() を使用する。
+        print(
+            "CLOUD WRITE: calling set_var",
+            "variable=", repr(variable),
+            "value=", repr(value),
+            flush=True
+        )
+        set_result = control_cloud.set_var(variable, value)
+        print("CLOUD WRITE: set_var returned:", repr(set_result), flush=True)
+
+        deadline = time.time() + verify_timeout
+        confirmed_activity = None
+        history_check_error = None
+
+        while history_before_error is None and time.time() < deadline:
+            try:
+                logs = control_cloud.logs(
+                    filter_by_var_named=variable,
+                    limit=20
+                )
+                if not isinstance(logs, list):
+                    history_check_error = repr(logs)
+                else:
+                    for activity in logs:
+                        if (
+                            str(activity.value) == value
+                            and activity.timestamp > before_timestamp
+                        ):
+                            confirmed_activity = activity
+                            break
+                    if confirmed_activity is not None:
+                        break
+            except Exception as e:
+                history_check_error = repr(e)
+
+            time.sleep(0.5)
+
+        result = {
+            "variable": variable,
+            "value": value,
+            "set_var_return": repr(set_result),
+            "history_confirmed": confirmed_activity is not None,
+            "previous_timestamp": before_timestamp,
+            "history_before_error": history_before_error,
+            "history_check_error": history_check_error
+        }
+
+        if confirmed_activity is not None:
+            result.update({
+                "history_value": str(confirmed_activity.value),
+                "history_username": confirmed_activity.username,
+                "history_timestamp": confirmed_activity.timestamp
+            })
+            print("CLOUD WRITE: CONFIRMED IN HISTORY", flush=True)
+        else:
+            print("CLOUD WRITE: SENT BUT NOT CONFIRMED IN HISTORY", flush=True)
+
+        last_write_result = result
+        return result
 
 
 # ==============================
@@ -230,6 +323,10 @@ def receiver_worker(startup_event):
             )
 
             if variable in DATA_VARIABLES:
+                # 通信2〜通信5の空文字は仕様どおり "1" として扱う。
+                if variable in DATA_VARIABLES[1:] and value == "":
+                    value = "1"
+
                 with data_lock:
                     received_data.append({
                         "variable": variable,
@@ -287,11 +384,21 @@ def receiver_worker(startup_event):
                 if stop_event.is_set():
                     break
 
-                control_cloud.set_var(CLOUD_VARIABLE, "1")
+                write_result = write_cloud_variable(
+                    CLOUD_VARIABLE,
+                    "1",
+                    verify_timeout=5
+                )
 
-                print("WAITING SET TO 1", flush=True)
+                if write_result["history_confirmed"]:
+                    print("WAITING SET TO 1: CONFIRMED", flush=True)
+                else:
+                    print(
+                        "WAITING SET TO 1: SENT, HISTORY NOT CONFIRMED",
+                        flush=True
+                    )
+
                 print("RECEIVER STARTED", flush=True)
-
                 break
 
             time.sleep(0.05)
@@ -378,261 +485,36 @@ def check_session():
 
 @app.route("/test_write", methods=["POST"])
 def test_write():
-    diagnostic_events = None
-    event_ready = threading.Event()
-    write_event = threading.Event()
-    received_activity = {}
-    send_result = None
-    websocket_connected = None
-    websocket_send_info = {
-        "called": False,
-        "completed": False,
-        "return_value": None,
-        "error": None,
-        "payload_length": None
-    }
-
+    """旧方式のset_var()で待機=0を送信し、履歴で確認する。"""
     try:
-        if control_cloud is None:
-            connect_scratch()
-
-        print("TEST WRITE: checking previous history", flush=True)
-
-        before_logs = control_cloud.logs(
-            filter_by_var_named=CLOUD_VARIABLE,
-            limit=20
+        result = write_cloud_variable(
+            CLOUD_VARIABLE,
+            "0",
+            verify_timeout=5
         )
 
-        if not isinstance(before_logs, list):
-            raise RuntimeError(
-                f"Could not read previous cloud logs: {before_logs}"
-            )
-
-        before_timestamp = max(
-            (log.timestamp for log in before_logs),
-            default=0
-        )
-
-        print("TEST WRITE: previous timestamp:", repr(before_timestamp), flush=True)
-        print("TEST WRITE: cloud class:", type(control_cloud).__name__, flush=True)
-        print("TEST WRITE: project id:", repr(control_cloud.project_id), flush=True)
-        print("TEST WRITE: cloud host:", repr(control_cloud.cloud_host), flush=True)
-        print("TEST WRITE: username:", repr(getattr(control_cloud, "username", None)), flush=True)
-        print("TEST WRITE: session attached:", control_cloud._session is not None, flush=True)
-
-        # 送信とは別のWebSocketで、Scratchから返ってくる更新イベントを監視する
-        print("TEST WRITE: starting temporary cloud event listener", flush=True)
-        diagnostic_events = control_cloud.events()
-
-        @diagnostic_events.event(thread=False)
-        def on_ready():
-            print("TEST WRITE EVENT: listener ready", flush=True)
-            event_ready.set()
-
-        @diagnostic_events.event(thread=False)
-        def on_set(activity):
-            variable = str(activity.var)
-            value = str(activity.value)
-            print(
-                "TEST WRITE EVENT: received",
-                "variable=", repr(variable),
-                "value=", repr(value),
-                "timestamp=", repr(activity.timestamp),
-                flush=True
-            )
-            if variable.removeprefix("☁ ") == CLOUD_VARIABLE and value == "0":
-                received_activity["variable"] = variable
-                received_activity["value"] = value
-                received_activity["timestamp"] = activity.timestamp
-                write_event.set()
-
-        diagnostic_events.start()
-
-        if not event_ready.wait(timeout=15):
-            raise TimeoutError("Temporary cloud event listener did not become ready")
-
-        print("TEST WRITE: sending 0", flush=True)
-
-        # set_var() が実際に送るパケットを記録する。
-        # セッションIDやCookieは記録しない。
-        sent_packets = []
-        original_send_packet = control_cloud._send_packet
-        active_websocket = getattr(control_cloud, "websocket", None)
-        original_websocket_send = None
-        websocket_send_wrapped = False
-
-        if active_websocket is not None:
-            try:
-                original_websocket_send = active_websocket.send
-
-                def capture_websocket_send(data, *args, **kwargs):
-                    websocket_send_info["called"] = True
-                    try:
-                        websocket_send_info["payload_length"] = (
-                            len(data) if hasattr(data, "__len__") else None
-                        )
-                    except Exception:
-                        websocket_send_info["payload_length"] = None
-
-                    print(
-                        "TEST WRITE: RAW WEBSOCKET SEND CALLED",
-                        "payload_length=", websocket_send_info["payload_length"],
-                        flush=True
-                    )
-
-                    try:
-                        result = original_websocket_send(data, *args, **kwargs)
-                        websocket_send_info["completed"] = True
-                        websocket_send_info["return_value"] = repr(result)
-                        print(
-                            "TEST WRITE: RAW WEBSOCKET SEND COMPLETED:",
-                            repr(result),
-                            flush=True
-                        )
-                        return result
-                    except Exception as send_error:
-                        websocket_send_info["error"] = repr(send_error)
-                        print(
-                            "TEST WRITE: RAW WEBSOCKET SEND ERROR:",
-                            repr(send_error),
-                            flush=True
-                        )
-                        raise
-
-                active_websocket.send = capture_websocket_send
-                websocket_send_wrapped = True
-            except Exception as wrap_error:
-                websocket_send_info["error"] = (
-                    "Could not wrap websocket.send: " + repr(wrap_error)
-                )
-                print(
-                    "TEST WRITE: COULD NOT WRAP WEBSOCKET SEND:",
-                    repr(wrap_error),
-                    flush=True
-                )
-        else:
-            websocket_send_info["error"] = "control_cloud.websocket is unavailable"
-
-        def capture_send_packet(packet):
-            sent_packets.append(dict(packet))
-            print(
-                "TEST WRITE: OUTGOING PACKET:",
-                repr({
-                    "method": packet.get("method"),
-                    "name": packet.get("name"),
-                    "value": packet.get("value"),
-                    "user": packet.get("user"),
-                    "project_id": packet.get("project_id")
-                }),
-                flush=True
-            )
-            return original_send_packet(packet)
-
-        control_cloud._send_packet = capture_send_packet
-        try:
-            send_result = control_cloud.set_var(CLOUD_VARIABLE, "0")
-        finally:
-            control_cloud._send_packet = original_send_packet
-            if websocket_send_wrapped:
-                try:
-                    active_websocket.send = original_websocket_send
-                except Exception as restore_error:
-                    print(
-                        "TEST WRITE: WEBSOCKET SEND RESTORE ERROR:",
-                        repr(restore_error),
-                        flush=True
-                    )
-
-        websocket_connected = getattr(
-            getattr(control_cloud, "websocket", None),
-            "connected",
-            None
-        )
-
-        print("TEST WRITE: set_var return:", repr(send_result), flush=True)
-        print("TEST WRITE: active connection:", repr(control_cloud.active_connection), flush=True)
-        print("TEST WRITE: websocket connected:", repr(websocket_connected), flush=True)
-        print("TEST WRITE: last_var_set:", repr(getattr(control_cloud, "last_var_set", None)), flush=True)
-        print("TEST WRITE: waiting up to 10 seconds for echoed cloud event", flush=True)
-
-        event_confirmed = write_event.wait(timeout=10)
-        print("TEST WRITE: websocket event confirmed:", event_confirmed, flush=True)
-
-        confirmed_activity = None
-        for attempt in range(10):
-            time.sleep(1)
-            logs = control_cloud.logs(
-                filter_by_var_named=CLOUD_VARIABLE,
-                limit=20
-            )
-
-            if not isinstance(logs, list):
-                raise RuntimeError(f"Could not read cloud logs: {logs}")
-
-            for activity in logs:
-                if (
-                    str(activity.value) == "0"
-                    and activity.timestamp > before_timestamp
-                ):
-                    confirmed_activity = activity
-                    break
-
-            if confirmed_activity is not None:
-                break
-
-            print("TEST WRITE: no new 0 found", attempt + 1, "/ 10", flush=True)
-
-        if confirmed_activity is not None:
-            print("TEST WRITE: NEW 0 CONFIRMED IN HISTORY", flush=True)
+        if result["history_confirmed"]:
             return jsonify({
                 "status": "success",
                 "written": "0",
-                "history_confirmed": True,
-                "websocket_event_confirmed": event_confirmed,
-                "websocket_event": received_activity,
-                "history_value": str(confirmed_activity.value),
-                "history_username": confirmed_activity.username,
-                "history_timestamp": confirmed_activity.timestamp,
-                "previous_timestamp": before_timestamp,
-                "set_var_return": repr(send_result),
-                "outgoing_packet": sent_packets[-1] if sent_packets else None,
-                "active_connection": bool(control_cloud.active_connection),
-                "websocket_connected": websocket_connected,
-                "websocket_send": websocket_send_info
+                **result
             })
 
-        print("TEST WRITE: NEW 0 NOT CONFIRMED IN HISTORY", flush=True)
+        # set_var()は呼び出したが、履歴に現れなかった状態。
+        # 送信失敗と断定せず、未確認として返す。
         return jsonify({
-            "status": "failed",
+            "status": "sent_unconfirmed",
             "written": "0",
-            "history_confirmed": False,
-            "websocket_event_confirmed": event_confirmed,
-            "websocket_event": received_activity,
-            "set_var_return": repr(send_result),
-            "outgoing_packet": sent_packets[-1] if sent_packets else None,
-            "active_connection": bool(control_cloud.active_connection),
-            "websocket_connected": websocket_connected,
-            "websocket_send": websocket_send_info,
-            "message": "No new cloud history entry for 0"
-        }), 500
+            "message": "set_var was called, but no new cloud history entry was confirmed",
+            **result
+        }), 202
 
     except Exception as e:
         print("TEST WRITE ERROR:", repr(e), flush=True)
         return jsonify({
             "status": "error",
-            "message": str(e),
-            "websocket_event_confirmed": write_event.is_set(),
-            "websocket_event": received_activity,
-            "websocket_send": websocket_send_info
+            "message": str(e)
         }), 500
-
-    finally:
-        if diagnostic_events is not None:
-            try:
-                diagnostic_events.stop()
-                print("TEST WRITE: temporary event listener stopped", flush=True)
-            except Exception as stop_error:
-                print("TEST WRITE: event listener stop error:", repr(stop_error), flush=True)
 
 
 # ==============================
@@ -641,30 +523,40 @@ def test_write():
 
 @app.route("/set_waiting", methods=["POST"])
 def set_waiting():
-    global control_cloud
-
     try:
         if control_cloud is None:
             connect_scratch()
 
         current = control_cloud.get_var(CLOUD_VARIABLE)
 
-        if str(current) == "0":
-            control_cloud.set_var(CLOUD_VARIABLE, "1")
+        if str(current) != "0":
+            return jsonify({
+                "status": "unchanged",
+                "value": str(current)
+            })
 
+        result = write_cloud_variable(
+            CLOUD_VARIABLE,
+            "1",
+            verify_timeout=5
+        )
+
+        if result["history_confirmed"]:
             return jsonify({
                 "status": "changed",
-                "value": "1"
+                "value": "1",
+                **result
             })
 
         return jsonify({
-            "status": "unchanged",
-            "value": str(current)
-        })
+            "status": "sent_unconfirmed",
+            "value": "1",
+            "message": "set_var was called, but cloud history did not confirm the change",
+            **result
+        }), 202
 
     except Exception as e:
         print("SET WAITING ERROR:", repr(e), flush=True)
-
         return jsonify({
             "status": "error",
             "message": str(e)
@@ -758,7 +650,8 @@ def status():
             "received_count": count,
             "combined_length": combined_length,
             "binary_length": binary_length,
-            "error": last_error
+            "error": last_error,
+            "last_write": last_write_result
         })
 
 
