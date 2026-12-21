@@ -31,6 +31,7 @@ data_lock = threading.Lock()
 state_lock = threading.Lock()
 connection_lock = threading.Lock()
 stop_event = threading.Event()
+waiting_acknowledged = False
 
 
 # ==============================
@@ -133,6 +134,7 @@ def combine_received_data():
 def receiver_worker(startup_event):
     global processing, completed
     global listener_ready_state, last_error, events
+    global waiting_acknowledged
 
     try:
         print("Connecting to Scratch...", flush=True)
@@ -157,12 +159,32 @@ def receiver_worker(startup_event):
 
         @events.event(thread=False)
         def on_set(activity):
-            global processing, completed
+            global processing, completed, waiting_acknowledged
 
-            variable = activity.var
+            variable = str(activity.var).removeprefix("☁ ").strip()
             value = str(activity.value)
 
             print("VARIABLE:", variable, "VALUE:", value, flush=True)
+
+            # 待機=0 はポーリングせず、クラウド変更イベントで検出する。
+            if variable == CLOUD_VARIABLE and value == "0":
+                with state_lock:
+                    should_acknowledge = not waiting_acknowledged
+                    if should_acknowledge:
+                        waiting_acknowledged = True
+
+                if should_acknowledge:
+                    print("WAITING EVENT DETECTED: 0", flush=True)
+                    try:
+                        control_cloud.set_var(CLOUD_VARIABLE, "1")
+                        print("WAITING SET TO 1", flush=True)
+                        print("RECEIVER STARTED", flush=True)
+                    except Exception as e:
+                        print("WAITING ACK ERROR:", repr(e), flush=True)
+                        with state_lock:
+                            last_error = str(e)
+                            processing = False
+                return
 
             if variable in DATA_VARIABLES:
                 with data_lock:
@@ -187,33 +209,9 @@ def receiver_worker(startup_event):
         if not listener_ready.wait(timeout=10):
             raise TimeoutError("Cloud event listener did not start")
 
-        print("Waiting for cloud variable 0...", flush=True)
-        wait_started = time.time()
-
-        while not stop_event.is_set():
-            with state_lock:
-                if completed:
-                    break
-
-            current = control_cloud.get_var(CLOUD_VARIABLE)
-            print("WAITING CHECK:", repr(current), flush=True)
-
-            if str(current) == "0":
-                print("WAITING VALUE IS 0", flush=True)
-                time.sleep(0.1)
-
-                if stop_event.is_set():
-                    break
-
-                control_cloud.set_var(CLOUD_VARIABLE, "1")
-                print("WAITING SET TO 1", flush=True)
-                print("RECEIVER STARTED", flush=True)
-                break
-
-            if time.time() - wait_started > 60:
-                raise TimeoutError("Waiting variable did not become 0 within 60 seconds")
-
-            time.sleep(0.05)
+        print("Waiting for cloud variable 0 event...", flush=True)
+        # 以後は on_set() が待機=0 と通信データ、待機=2 を処理する。
+        # get_var() によるポーリングは行わない。
 
     except Exception as e:
         print("RECEIVER WORKER ERROR:", repr(e), flush=True)
@@ -277,7 +275,7 @@ def set_waiting():
 def start():
     global processing, completed, listener_ready_state, last_error
     global received_data, latest_data, combined_data, binary_data, binary_error
-    global receiver_thread
+    global receiver_thread, waiting_acknowledged
 
     with state_lock:
         if processing:
@@ -290,6 +288,7 @@ def start():
         completed = False
         listener_ready_state = False
         last_error = None
+        waiting_acknowledged = False
 
     stop_event.set()
     stop_events()
