@@ -384,6 +384,13 @@ def test_write():
     received_activity = {}
     send_result = None
     websocket_connected = None
+    websocket_send_info = {
+        "called": False,
+        "completed": False,
+        "return_value": None,
+        "error": None,
+        "payload_length": None
+    }
 
     try:
         if control_cloud is None:
@@ -450,6 +457,61 @@ def test_write():
         # セッションIDやCookieは記録しない。
         sent_packets = []
         original_send_packet = control_cloud._send_packet
+        active_websocket = getattr(control_cloud, "websocket", None)
+        original_websocket_send = None
+        websocket_send_wrapped = False
+
+        if active_websocket is not None:
+            try:
+                original_websocket_send = active_websocket.send
+
+                def capture_websocket_send(data, *args, **kwargs):
+                    websocket_send_info["called"] = True
+                    try:
+                        websocket_send_info["payload_length"] = (
+                            len(data) if hasattr(data, "__len__") else None
+                        )
+                    except Exception:
+                        websocket_send_info["payload_length"] = None
+
+                    print(
+                        "TEST WRITE: RAW WEBSOCKET SEND CALLED",
+                        "payload_length=", websocket_send_info["payload_length"],
+                        flush=True
+                    )
+
+                    try:
+                        result = original_websocket_send(data, *args, **kwargs)
+                        websocket_send_info["completed"] = True
+                        websocket_send_info["return_value"] = repr(result)
+                        print(
+                            "TEST WRITE: RAW WEBSOCKET SEND COMPLETED:",
+                            repr(result),
+                            flush=True
+                        )
+                        return result
+                    except Exception as send_error:
+                        websocket_send_info["error"] = repr(send_error)
+                        print(
+                            "TEST WRITE: RAW WEBSOCKET SEND ERROR:",
+                            repr(send_error),
+                            flush=True
+                        )
+                        raise
+
+                active_websocket.send = capture_websocket_send
+                websocket_send_wrapped = True
+            except Exception as wrap_error:
+                websocket_send_info["error"] = (
+                    "Could not wrap websocket.send: " + repr(wrap_error)
+                )
+                print(
+                    "TEST WRITE: COULD NOT WRAP WEBSOCKET SEND:",
+                    repr(wrap_error),
+                    flush=True
+                )
+        else:
+            websocket_send_info["error"] = "control_cloud.websocket is unavailable"
 
         def capture_send_packet(packet):
             sent_packets.append(dict(packet))
@@ -471,6 +533,15 @@ def test_write():
             send_result = control_cloud.set_var(CLOUD_VARIABLE, "0")
         finally:
             control_cloud._send_packet = original_send_packet
+            if websocket_send_wrapped:
+                try:
+                    active_websocket.send = original_websocket_send
+                except Exception as restore_error:
+                    print(
+                        "TEST WRITE: WEBSOCKET SEND RESTORE ERROR:",
+                        repr(restore_error),
+                        flush=True
+                    )
 
         websocket_connected = getattr(
             getattr(control_cloud, "websocket", None),
@@ -526,7 +597,8 @@ def test_write():
                 "set_var_return": repr(send_result),
                 "outgoing_packet": sent_packets[-1] if sent_packets else None,
                 "active_connection": bool(control_cloud.active_connection),
-                "websocket_connected": websocket_connected
+                "websocket_connected": websocket_connected,
+                "websocket_send": websocket_send_info
             })
 
         print("TEST WRITE: NEW 0 NOT CONFIRMED IN HISTORY", flush=True)
@@ -540,6 +612,7 @@ def test_write():
             "outgoing_packet": sent_packets[-1] if sent_packets else None,
             "active_connection": bool(control_cloud.active_connection),
             "websocket_connected": websocket_connected,
+            "websocket_send": websocket_send_info,
             "message": "No new cloud history entry for 0"
         }), 500
 
@@ -549,7 +622,8 @@ def test_write():
             "status": "error",
             "message": str(e),
             "websocket_event_confirmed": write_event.is_set(),
-            "websocket_event": received_activity
+            "websocket_event": received_activity,
+            "websocket_send": websocket_send_info
         }), 500
 
     finally:
