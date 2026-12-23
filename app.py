@@ -517,10 +517,10 @@ def receiver_worker(startup_event):
                     except Exception:
                         print("WAITING ACK ERROR", flush=True)
                         traceback.print_exc()
-with state_lock:
-    waiting_acknowledged = False
-    last_error = "Failed to acknowledge waiting variable"
-    processing = False
+                        with state_lock:
+                            waiting_acknowledged = False
+                            last_error = "Failed to acknowledge waiting variable"
+                            processing = False
                 return
 
             if variable in DATA_VARIABLES:
